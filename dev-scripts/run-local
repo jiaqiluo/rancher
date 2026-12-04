@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+
+## This script builds the Rancher binary and runs it on the host against an existing cluster.
+## It does not create a cluster. Pick a kubectl context from the menu, or set KUBE_CONTEXT.
+## The script shows the setup and asks for confirmation before it builds or runs Rancher.
+##
+## Environment:
+##   KUBE_CONTEXT              - kubectl context to use. Skips the menu.
+##   CATTLE_BOOTSTRAP_PASSWORD - bootstrap password (default: admin).
+##   CATTLE_CHART_DEFAULT_URL  - Git URL of the Rancher charts (default: https://github.com/rancher/charts).
+##   LOG_FILE                  - write the output to this file (default: rancher-logs.txt in the repo
+##                               root). Use an absolute path.
+## Any other variable that you set, for example CATTLE_FEATURES, goes to Rancher. It also replaces
+## the defaults of the script.
+## Flags:
+##   --no-build                - run the existing bin/rancher.
+##   --debug-build             - build without optimizations and inlining, so a debugger can attach.
+##   --dry-run                 - print what the script would do. Do not ask for a context. Do not
+##                               build or run Rancher.
+##   -y, --yes                 - do not ask for confirmation. The script always shows the setup first.
+##   -h, --help                - show this help.
+
+set -eo pipefail
+
+# Find the repo root, so that the script works from any directory and through a symlink.
+script="${BASH_SOURCE[0]}"
+while [ -L "$script" ]; do
+  link_dir=$(cd "$(dirname "$script")" && pwd)
+  script=$(readlink "$script")
+  [[ "$script" = /* ]] || script="$link_dir/$script"
+done
+repo_root=$(cd "$(dirname "$script")/.." && pwd -P)
+
+BUILD=true
+DEBUG_BUILD=false
+DRY_RUN=false
+YES=false
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help)
+      sed -n 's/^## \{0,1\}//p' "$script"
+      exit 0
+      ;;
+    --no-build) BUILD=false ;;
+    --debug-build) DEBUG_BUILD=true ;;
+    --dry-run) DRY_RUN=true ;;
+    -y | --yes) YES=true ;;
+    *)
+      echo "error: unknown flag '$arg'" >&2
+      exit 1
+      ;;
+  esac
+done
+
+LOG_FILE="${LOG_FILE:-$repo_root/rancher-logs.txt}"
+# The script runs Rancher in the repo root, so a relative path would be ambiguous.
+if [[ "$LOG_FILE" != /* ]]; then
+  echo "error: LOG_FILE must be an absolute path" >&2
+  exit 1
+fi
+
+for bin in go kubectl; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "error: '$bin' not found on PATH; install it and re-run." >&2
+    exit 1
+  fi
+done
+
+# pick_context sets KUBE_CONTEXT. It asks the user when KUBE_CONTEXT is empty.
+pick_context() {
+  local contexts=() name current choice i marker
+
+  while IFS= read -r name; do
+    [ -n "$name" ] && contexts+=("$name")
+  done < <(kubectl config get-contexts -o name 2>/dev/null)
+
+  if [ "${#contexts[@]}" -eq 0 ]; then
+    echo "error: no kubectl contexts found in your kubeconfig" >&2
+    exit 1
+  fi
+
+  # in_contexts returns success when the argument is a known context name.
+  in_contexts() {
+    local c
+    for c in "${contexts[@]}"; do
+      [ "$c" = "$1" ] && return 0
+    done
+    return 1
+  }
+
+  if [ -n "$KUBE_CONTEXT" ]; then
+    if ! in_contexts "$KUBE_CONTEXT"; then
+      echo "error: kubectl context '$KUBE_CONTEXT' not found" >&2
+      exit 1
+    fi
+    return
+  fi
+
+  if [ ! -t 0 ]; then
+    echo "error: no terminal to ask for a context; set KUBE_CONTEXT" >&2
+    exit 1
+  fi
+  current=$(kubectl config current-context 2>/dev/null || true)
+  echo "Kubectl contexts:" >&2
+  for i in "${!contexts[@]}"; do
+    marker=" "
+    [ "${contexts[$i]}" = "$current" ] && marker="*"
+    printf '  %s %d) %s\n' "$marker" "$((i + 1))" "${contexts[$i]}" >&2
+  done
+  while true; do
+    read -r -p "Pick a context [Enter = current${current:+: $current}]: " choice
+    if [ -z "$choice" ] && [ -n "$current" ] && in_contexts "$current"; then
+      KUBE_CONTEXT="$current"
+      return
+    fi
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#contexts[@]}" ]; then
+      KUBE_CONTEXT="${contexts[$((choice - 1))]}"
+      return
+    fi
+    echo "Enter a number from 1 to ${#contexts[@]}." >&2
+  done
+}
+
+# A dry run only prints the setup, so it does not ask for a context.
+if [ "$DRY_RUN" != true ]; then
+  pick_context
+fi
+
+# These settings have no default in the code. The Dockerfile sets them for the container.
+dockerfile_env() {
+  grep -m1 "^ENV $1=" "$repo_root/package/Dockerfile" | cut -d '=' -f2-
+}
+system_agent_version=$(dockerfile_env CATTLE_SYSTEM_AGENT_VERSION)
+upgrade_image=$(dockerfile_env CATTLE_SYSTEM_AGENT_UPGRADE_IMAGE)
+installer_image=$(dockerfile_env CATTLE_SYSTEM_AGENT_INSTALLER_IMAGE)
+suc_chart_version=$(dockerfile_env CATTLE_SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION)
+
+export CATTLE_DEV_MODE="${CATTLE_DEV_MODE:-yes}"
+export CATTLE_BOOTSTRAP_PASSWORD="${CATTLE_BOOTSTRAP_PASSWORD:-admin}"
+# The default URL of the code, https://git.rancher.io/, has no staging branch in the charts repo.
+export CATTLE_CHART_DEFAULT_URL="${CATTLE_CHART_DEFAULT_URL:-https://github.com/rancher/charts}"
+export CATTLE_SYSTEM_AGENT_UPGRADE_IMAGE="${CATTLE_SYSTEM_AGENT_UPGRADE_IMAGE:-${upgrade_image//\$\{CATTLE_SYSTEM_AGENT_VERSION\}/$system_agent_version}}"
+export CATTLE_SYSTEM_AGENT_INSTALLER_IMAGE="${CATTLE_SYSTEM_AGENT_INSTALLER_IMAGE:-$installer_image}"
+export CATTLE_SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION="${CATTLE_SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION:-$suc_chart_version}"
+
+args=(--add-local=true --no-cacerts --debug)
+
+build_cmd=(go build)
+[ "$DEBUG_BUILD" = true ] && build_cmd+=("-gcflags=-N -l")
+build_cmd+=(-o bin/rancher .)
+build_text=$(printf '%q ' "${build_cmd[@]}")
+run_text="bin/rancher ${args[*]} 2>&1 | tee $LOG_FILE"
+
+echo "Rancher will run with this setup."
+echo "  "
+echo "Kubectl context: ${KUBE_CONTEXT:-<you pick one from the menu before the run>}"
+echo "  "
+echo "Environment:"
+echo "  KUBECONFIG=<temporary kubeconfig for the chosen context>"
+echo "  CATTLE_DEV_MODE=$CATTLE_DEV_MODE"
+echo "  CATTLE_BOOTSTRAP_PASSWORD=<hidden>"
+echo "  CATTLE_CHART_DEFAULT_URL=$CATTLE_CHART_DEFAULT_URL"
+echo "  CATTLE_SYSTEM_AGENT_UPGRADE_IMAGE=$CATTLE_SYSTEM_AGENT_UPGRADE_IMAGE"
+echo "  CATTLE_SYSTEM_AGENT_INSTALLER_IMAGE=$CATTLE_SYSTEM_AGENT_INSTALLER_IMAGE"
+echo "  CATTLE_SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION=$CATTLE_SYSTEM_UPGRADE_CONTROLLER_CHART_VERSION"
+echo "  "
+echo "  To set or override a variable, put it before the command. For example:"
+echo "    CATTLE_CHART_DEFAULT_BRANCH=dev-v2.16 CATTLE_FEATURES=harvester=false $0"
+echo "  "
+echo "Commands, run in $repo_root:"
+[ "$BUILD" = true ] && echo "  $build_text"
+echo "  $run_text"
+echo "  "
+
+[ "$DRY_RUN" = true ] && exit 0
+
+if [ "$BUILD" = false ] && [ ! -x "$repo_root/bin/rancher" ]; then
+  echo "error: bin/rancher not found; run without --no-build" >&2
+  exit 1
+fi
+
+if [ "$YES" != true ]; then
+  if [ ! -t 0 ]; then
+    echo "error: no terminal to ask for confirmation; use --yes" >&2
+    exit 1
+  fi
+  read -r -p "Continue? [y/N]: " answer
+  case "$answer" in
+    y | Y | yes | YES) ;;
+    *)
+      echo "Canceled."
+      exit 1
+      ;;
+  esac
+fi
+
+# Pin the context in a private kubeconfig. This leaves the current context of the user unchanged.
+kubeconfig=$(mktemp)
+trap 'rm -f "$kubeconfig"' EXIT
+chmod 600 "$kubeconfig"
+kubectl config view --minify --flatten --context "$KUBE_CONTEXT" >"$kubeconfig"
+export KUBECONFIG="$kubeconfig"
+
+if [ "$BUILD" = true ]; then
+  echo "+ $build_text"
+  (cd "$repo_root" && "${build_cmd[@]}")
+fi
+
+echo "+ $run_text"
+(cd "$repo_root" && bin/rancher "${args[@]}") 2>&1 | tee "$LOG_FILE"

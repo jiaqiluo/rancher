@@ -39,6 +39,41 @@ helm upgrade --install rancher/rancher \
   --set rancherImageTag="dev-tag"
 ```
 
+## Run the Rancher binary locally
+
+To build Rancher and run the binary on your machine, use `dev-scripts/run-local`. The script does
+not build an image and does not create a cluster. It needs `go` and `kubectl`, and a cluster that
+a kubectl context already points to.
+
+```shell
+./dev-scripts/run-local
+```
+
+The script lists your kubectl contexts and asks you to pick one. It writes the chosen context to a
+temporary kubeconfig, so your current context does not change. The script shows the setup and asks
+for confirmation. Then it builds `bin/rancher` and runs it with
+`--add-local=true --no-cacerts --debug`. Press Ctrl-C to stop Rancher. You can start the script from
+any directory. It builds and runs Rancher in the repository root.
+
+- `KUBE_CONTEXT` - kubectl context to use. The script does not show the menu.
+- `CATTLE_BOOTSTRAP_PASSWORD` - bootstrap password (default: `admin`).
+- `CATTLE_CHART_DEFAULT_URL` - Git URL of the Rancher charts (default: `https://github.com/rancher/charts`).
+- `LOG_FILE` - write the output to this file (default: `rancher-logs.txt` in the repository root).
+  Use an absolute path.
+- Any other environment variable that you set, for example `CATTLE_FEATURES`, goes to Rancher. It
+  also replaces the defaults of the script:
+  ```shell
+  CATTLE_CHART_DEFAULT_BRANCH=dev-v2.16 CATTLE_FEATURES=harvester=false ./dev-scripts/run-local
+  ```
+- `--no-build` - run the existing `bin/rancher`.
+- `--debug-build` - build with `-gcflags="-N -l"`, so a debugger can attach to the binary.
+- `--dry-run` - print the environment and commands. The script does not ask for a context. It does
+  not build or run Rancher.
+- `-y`, `--yes` - do not ask for confirmation.
+- `-h`, `--help` - show the help.
+
+Rancher installs its components, such as Fleet and Turtles, into the chosen cluster.
+
 ## Local dev flow for the CAPRKE2 v2prov test
 
 `Test_Operation_SetE_CAPRKE2DockerOperations` is a local-only integration test that exercises
@@ -60,7 +95,7 @@ Prerequisites on your machine: `docker`, `k3d`, `kubectl`.
 2. **Run Rancher against the new cluster.** Rancher reads `~/.kube/config`, which now points at
    `k3d-local-caprke2`. Start it however you normally do — the GoLand run target, or:
    ```shell
-   ./dev-scripts/quick
+   ./dev-scripts/run-local
    ```
    Rancher will install Turtles into the cluster on first startup.
 

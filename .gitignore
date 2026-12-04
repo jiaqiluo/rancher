@@ -24,6 +24,7 @@ tests/integration/.idea/
 *.pyc
 __pycache__
 /management-state
+/rancher-logs.txt
 /rancher
 *.pytest_cache
 .kube/
